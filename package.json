@@ -5,14 +5,13 @@
   "main": "index.js",
   "scripts": {
     "start": "node --watch index.js",
-    "test": "node test/expiry.test.mjs && node test/expiry-command.test.mjs && node test/members.test.mjs && node test/members-command.test.mjs && node test/woocommerce-service.test.mjs"
+    "test": "node test/expiry.test.mjs && node test/expiry-command.test.mjs && node test/members.test.mjs && node test/members-command.test.mjs && node test/academy-store.test.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "",
   "dependencies": {
-    "@woocommerce/woocommerce-rest-api": "^1.0.2",
     "axios": "^1.12.2",
     "discord.js": "^14.24.0",
     "dotenv": "^17.2.3",

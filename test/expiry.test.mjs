@@ -102,7 +102,7 @@ function sandbox({ wcOrders = [], leftGuild = [], channelOk = true, findResult =
     readExpiryDailyCount: d => st.daily[d] || 0, addExpiryDailyCount: (d, n) => { st.daily[d] = (st.daily[d] || 0) + n; },
     ADMIN_LOG_CHANNEL_ID: 'admin', ACTIVATION_LOG_CHANNEL_ID: undefined, WEBINAR_LOCK_PATH: 'x',
     ...plan,
-    woocommerce: {
+    store: {
       getAllOrders: async (status, params) => {
         st.fetches.push([status, params]);
         if (status === 'finished' && finishedFails) throw new Error('boom');
@@ -110,7 +110,7 @@ function sandbox({ wcOrders = [], leftGuild = [], channelOk = true, findResult =
       },
       markOrderFinished: async id => st.finished.push(id),
       findOrderByUUID: async () => findResult,
-      updateOrderMemberData: async (id, m) => st.wcUpdates.push(id),
+      activateOrder: async id => st.wcUpdates.push(id),
     },
     client: { user: {}, guilds: { fetch: async () => guild }, channels: { fetch: async () => channelOk ? { isTextBased: () => true, send: async m => st.sent.push(m) } : null } },
     removeMember: async (g, id) => (st.removed.push(id), { success: true }),
@@ -144,10 +144,12 @@ r = await sb.ctx.runExpiryCheck({ maxRemovals: NaN });
 check('F invalid maxRemovals falls back to default cap', r.halted === true);
 
 // I. daily run: orders closed by the Telegram checker
+sb = sandbox({ wcOrders: [closed({ id: 42, discord: 'L1', expiry: TODAY })], roleHolders: ['L1'], env: { LIFETIME_ROLE_ID: 'LIFE' } });
+r = await sb.ctx.runExpiryCheck();
+check('I a Lifetime role holder keeps the member role, the order is finished', sb.st.removed.length === 0 && sb.st.finished.join() === '42' && r.tally.kept_lifetime === 1);
 sb = sandbox({ wcOrders: [closed({ id: 40, discord: 'H1', expiry: TODAY }), closed({ id: 41, discord: 'H2', expiry: TODAY })], roleHolders: ['H1'] });
 r = await sb.ctx.runExpiryCheck({ dryRun: true });
 check('I dry run: 1 removal (role still on), 1 already without role, nothing changed', r.summary.remove === 1 && r.summary.already_without_role === 1 && sb.st.removed.length === 0 && sb.st.finished.length === 0);
-check('I finished orders fetched with modified_after (not all 5,000)', sb.st.fetches.some(([st, p]) => st === 'finished' && /^\d{4}-\d{2}-\d{2}T00:00:00$/.test(p?.modified_after || '')));
 r = await sb.ctx.runExpiryCheck();
 check('I live run: role removed for H1, both orders marked done', sb.st.removed.join() === 'H1' && sb.st.finished.sort().join() === '40,41' && r.tally.removed === 1 && r.tally.already_without_role === 1);
 check('I preview + confirm download the member list once (a second full fetch is rate-limited by Discord)', sb.st.fullFetches === 1);
