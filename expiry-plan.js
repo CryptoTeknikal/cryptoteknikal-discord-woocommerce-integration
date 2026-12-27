@@ -218,6 +218,11 @@ export async function executeExpiryPlan(plan, deps) {
       if (r.unactivatedRenewalOrderId) {
         deps.log('WARN', 'Removed role but member has an unactivated newer order', { discordId: r.discordId, orderId: r.orderId, renewalOrderId: r.unactivatedRenewalOrderId });
       }
+      if (res.keptLifetime) {
+        deps.log('INFO', 'Lifetime role holder keeps the member role; order finished', { discordId: r.discordId, orderId: r.orderId });
+        outcomes.push({ ...r, outcome: 'kept_lifetime' });
+        continue;
+      }
       const outcome = res.notInGuild ? 'not_in_guild' : 'removed';
       deps.log('INFO', outcome === 'removed' ? 'Auto-removed membership role and marked order finished' : 'Member no longer in server; marked order finished', { discordId: r.discordId, orderId: r.orderId, expiry: r.expiry, daysOverdue: r.daysOverdue });
       outcomes.push({ ...r, outcome });

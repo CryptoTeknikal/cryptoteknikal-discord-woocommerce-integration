@@ -37,7 +37,7 @@ function sandbox({ orders = [], env = { EXPIRY_COMMAND_KEY: KEY } } = {}) {
     SlashCommandBuilder: discord.SlashCommandBuilder, PermissionFlagsBits: discord.PermissionFlagsBits, MessageFlags: discord.MessageFlags,
     AttachmentBuilder: discord.AttachmentBuilder, ActionRowBuilder: discord.ActionRowBuilder, ButtonBuilder: discord.ButtonBuilder, ButtonStyle: discord.ButtonStyle,
     EmbedBuilder: discord.EmbedBuilder, ModalBuilder: discord.ModalBuilder, TextInputBuilder: discord.TextInputBuilder, TextInputStyle: discord.TextInputStyle,
-    woocommerce: { getAllOrders: async () => (st.wcFetches++, st.wcOrders), markOrderFinished: async id => st.finished.push(id) },
+    store: { getAllOrders: async () => (st.wcFetches++, st.wcOrders), markOrderFinished: async id => st.finished.push(id) },
     client: { user: {}, guilds: { fetch: async () => guild }, channels: { fetch: async () => ({ isTextBased: () => true, send: async m => st.posts.push(m) }) } },
     removeMember: async (g, id) => (st.removed.push(id), { success: true }),
     appendBotLog: () => {}, logCritical: async t => st.critical.push(t),

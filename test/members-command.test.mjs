@@ -46,7 +46,7 @@ function sandbox({ env = {} } = {}) {
     SlashCommandBuilder: discord.SlashCommandBuilder, PermissionFlagsBits: discord.PermissionFlagsBits, MessageFlags: discord.MessageFlags,
     AttachmentBuilder: discord.AttachmentBuilder, ActionRowBuilder: discord.ActionRowBuilder, ButtonBuilder: discord.ButtonBuilder, ButtonStyle: discord.ButtonStyle,
     EmbedBuilder: discord.EmbedBuilder, ModalBuilder: discord.ModalBuilder, TextInputBuilder: discord.TextInputBuilder, TextInputStyle: discord.TextInputStyle,
-    woocommerce: {
+    store: {
       getAllOrdersAnyStatus: async () => (st.wcFetches++, st.orders),
       getAllOrders: async () => (st.wcFetches++, st.orders.filter(o => o.status === 'completed')),
       markOrderFinished: async () => { throw new Error('read-only command must not write'); },
@@ -179,7 +179,7 @@ r = await flow(sb, { sub: 'list' });
 check('8 list: 2 role holders, CSV, WooCommerce not read', last(r.m).content.includes('member role: 2') && csvLines(last(r.m)) === 3 && sb.st.wcFetches === 0);
 r = await flow(sb, { sub: 'list', detailed: true });
 let e8 = last(r.m);
-check('8 list detailed: membership buckets + detailed CSV + data time', sb.st.wcFetches === 1 && e8.content.includes('3 months: 1') && e8.content.includes('WooCommerce data from') &&
+check('8 list detailed: membership buckets + detailed CSV + data time', sb.st.wcFetches === 1 && e8.content.includes('3 months: 1') && e8.content.includes('Academy data from') &&
   e8.files[0].name.startsWith('members-detailed-') && e8.files[0].attachment.toString().split('\n')[0].includes('membership'));
 
 // 9. find by query

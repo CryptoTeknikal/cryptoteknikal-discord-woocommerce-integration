@@ -6,7 +6,7 @@ import dotenv from "dotenv";
 import cron from "node-cron";
 import fs from "fs";
 import path from "path";
-import { WooCommerceService } from "./woocommerce-service.js";
+import { AcademyStore } from "./academy-store.js";
 import { planExpiryRun, executeExpiryPlan, localTodayIso, isExpiredForActivation, normalizeExpiry, restrictPlan, planToCsv, markAlreadyWithoutRole, addDaysIso, limitPlan, ORDER_CHANGING_ACTIONS } from "./expiry-plan.js";
 import { buildMembersReport, membersToCsv, auditMemberships, auditToCsv, parseFindQuery, findMembership, formatFindResult, md, AUDIT_CODES } from "./membership-report.js";
 
@@ -15,7 +15,7 @@ dotenv.config();
 const app = express();
 app.use(express.json());
 
-const woocommerce = new WooCommerceService();
+const store = new AcademyStore();
 
 // --- LOGGING UTILITY ---
 const BOT_LOG_FILE = process.env.BOT_LOG_FILE || path.join(process.cwd(), 'bot-activity.log');
@@ -246,7 +246,7 @@ async function activateOrderForDiscordUser(uuid, discordUser) {
     // ─────────────────────────────────────────────
     // 2️⃣ FALL THROUGH TO WOO LOGIC (UNCHANGED)
     // ─────────────────────────────────────────────
-    const found = await woocommerce.findOrderByUUID(uuid);
+    const found = await store.findOrderByUUID(uuid);
     if (!found) {
       result = { success: false, code: 'NOT_FOUND' };
       return result;
@@ -297,17 +297,12 @@ async function activateOrderForDiscordUser(uuid, discordUser) {
     }
 
     try {
-      await woocommerce.updateOrderMemberData(found.orderId, [
-        { key: 'activation_used', value: '1' },
-        { key: 'activation_used_at', value: new Date().toISOString() },
-        { key: 'discord_id', value: discordUser.id },
-        { key: 'discord_username', value: discordUser.tag }
-      ]);
+      await store.activateOrder(found.orderId, discordUser);
       result = { success: true, code: 'OK', orderId: found.orderId };
     } catch (err) {
-      appendBotLog('ERROR', 'Failed to update WC order after activation (modal/button)', { orderId: found.orderId, userId: discordUser.id, error: err.message });
-      await logCritical('Activation WC Update Failed', { orderId: found.orderId, userId: discordUser.id, error: err.message });
-      result = { success: false, code: 'WC_UPDATE_FAILED', error: err.message, orderId: found.orderId };
+      appendBotLog('ERROR', 'Failed to save the activation to the Academy', { orderId: found.orderId, userId: discordUser.id, error: err.message });
+      await logCritical('Activation Not Saved To The Academy', { orderId: found.orderId, userId: discordUser.id, error: err.message });
+      result = { success: false, code: 'SAVE_FAILED', error: err.message, orderId: found.orderId };
     }
   } catch (e) {
     appendBotLog('ERROR', 'Error during activation helper', { userId: discordUser.id, error: e.message });
@@ -336,6 +331,34 @@ async function activateOrderForDiscordUser(uuid, discordUser) {
       appendBotLog('WARN', 'Failed to send activation attempt log to channel', { error: logErr.message });
     }
     return result;
+  }
+}
+
+let linkingRunning = false;
+
+async function activateLinkedOrders() {
+  if (linkingRunning) return;
+  linkingRunning = true;
+  try {
+    const orders = await store.findLinkedOrders();
+    if (!orders.length) return;
+    const guild = await client.guilds.fetch(process.env.GUILD_ID);
+    for (const order of orders) {
+      const member = await guild.members.fetch(order.linked_discord.id).catch(() => null);
+      if (!member) continue;
+      try {
+        await member.roles.add(process.env.MEMBER_ROLE_ID);
+        if (/lifetime/i.test(order.line_items[0].name)) await member.roles.add(process.env.LIFETIME_ROLE_ID);
+        await store.activateOrder(order.id, member.user);
+        appendBotLog('INFO', 'Activated an order from the Discord linked on the Academy', { orderId: order.id, userId: member.user.id });
+      } catch (error) {
+        appendBotLog('ERROR', 'Could not activate a linked order', { orderId: order.id, userId: member.user.id, error: error.message });
+      }
+    }
+  } catch (error) {
+    appendBotLog('ERROR', 'Linked orders check failed', { error: error.message });
+  } finally {
+    linkingRunning = false;
   }
 }
 
@@ -418,8 +441,8 @@ client.on('messageCreate', async (message) => {
               case 'NO_ROLE_CONFIG':
                 await message.reply('Server role is not configured (MEMBER_ROLE_ID). Contact the admins.');
                 break;
-              case 'WC_UPDATE_FAILED':
-                await message.reply('Activation succeeded but failed to persist to WooCommerce. Admins have been alerted.');
+              case 'SAVE_FAILED':
+                await message.reply('Activation succeeded but could not be saved to the Academy. Admins have been alerted.');
                 break;
               default:
                 await message.reply('An error occurred while activating your code. Please try again later or contact support.');
@@ -444,7 +467,7 @@ client.on('messageCreate', async (message) => {
       if (contentLower.startsWith(ex)) {
         try {
           await message.reply('Checking your membership status...');
-          const order = await woocommerce.findActiveOrderByDiscordId(message.author.id);
+          const order = await store.findActiveOrderByDiscordId(message.author.id);
           if (!order) {
             await message.reply('No active membership found for your account. If you believe this is an error, contact support.');
             return;
@@ -560,8 +583,8 @@ client.on('interactionCreate', async (interaction) => {
             await interaction.editReply('Server not configured correctly. Contact admins.');
             return;
           }
-          if (result.code === 'WC_UPDATE_FAILED') {
-            await interaction.editReply('Activation succeeded but failed to persist to WooCommerce. Admins have been alerted.');
+          if (result.code === 'SAVE_FAILED') {
+            await interaction.editReply('Activation succeeded but could not be saved to the Academy. Admins have been alerted.');
             return;
           }
           await interaction.editReply('An error occurred while activating your code. Please try again later.');
@@ -780,7 +803,7 @@ function parseMembershipDuration(productName) {
     return {
       label: '3 Bulan',
       months: 3,
-      renewUrl: 'https://s.id/PerpanjangCTA_3-Bulan'
+      renewUrl: 'https://learn.cryptoteknikal.id/dashboard/membership'
     };
   }
 
@@ -788,7 +811,7 @@ function parseMembershipDuration(productName) {
     return {
       label: '1 Tahun',
       months: 12,
-      renewUrl: 'https://s.id/PerpanjangCTA_1-Tahun'
+      renewUrl: 'https://learn.cryptoteknikal.id/dashboard/membership'
     };
   }
 
@@ -813,8 +836,6 @@ Halo ${firstName},
 Keanggotaan **Crypto Teknikal Academy** kamu yang berdurasi **${durationLabel}** akan habis pada esok hari, yaitu **${expiryDateFormatted}**.
 Segera lakukan perpanjang membership kamu sebelum habis!
 
-Untuk kamu yang ingin perpanjang, bisa gunakan kode voucher **MEMBER10** untuk mendapatkan diskon 10% saat perpanjang keanggotaan kamu.
-
 👉 **Perpanjang Keanggotaan Kamu Disini**
 ${renewUrl}
 
@@ -826,7 +847,6 @@ function buildEmailContent({ firstName, durationLabel, expiryDateFormatted, rene
   return (
     `<p>Halo ${firstName},</p>` +
     `<p>Keanggotaan <strong>Crypto Teknikal Academy</strong> kamu yang berdurasi <strong>${durationLabel}</strong> akan habis pada esok hari, yaitu <strong>${expiryDateFormatted}</strong>. Segera lakukan perpanjang membership kamu sebelum habis!</p>` +
-    `<p>Untuk kamu yang ingin perpanjang, bisa gunakan kode voucher <strong>MEMBER10</strong> untuk mendapatkan diskon 10% saat perpanjang keanggotaan kamu.</p>` +
     `<p>` +
       `<a href="${renewUrl}" style="display:inline-block;padding:10px 18px;font-size:16px;color:#ffffff;background-color:#5865F2;text-decoration:none;border-radius:6px;">` +
         `Perpanjang Keanggotaan Kamu Disini` +
@@ -964,6 +984,8 @@ async function sendExpiryReminderDMAndEmail(order) {
   }
 }
 
+const REMIND_MEMBERS = process.env.EXPIRY_REMIND_MEMBERS === 'true';
+
 async function runExpiryReminder() {
   appendBotLog('INFO', 'Running expiry reminder (tomorrow)...');
 
@@ -972,7 +994,7 @@ async function runExpiryReminder() {
     // Find orders expiring today using a fixed timezone offset (default UTC+7)
     const tomorrow = getDateWithOffset(1);
 
-    const expiringTomorrow = await woocommerce.findOrdersExpiringOn(tomorrow);
+    const expiringTomorrow = await store.findOrdersExpiringOn(tomorrow);
     appendBotLog(
       'INFO',
       `Found ${expiringTomorrow.length} orders expiring tomorrow`,
@@ -1006,7 +1028,7 @@ async function runExpiryReminder() {
         buffer = '';
       }
       buffer += line;
-      await sendExpiryReminderDMAndEmail(order);
+      if (REMIND_MEMBERS) await sendExpiryReminderDMAndEmail(order);
     }
 
     if (buffer.trim()) {
@@ -1067,11 +1089,8 @@ async function runExpiryCheck({ dryRun = false, date = null, maxRemovals = DEFAU
   if (!dryRun) expiryRunActive = true;
 
   try {
-    // One fetch for the whole run (was: a full scan of every order per expiring order), plus finished
-    // orders changed recently — the ones the Telegram checker closes. There are thousands of old
-    // finished orders, so only recently modified ones are fetched.
-    const completed = await woocommerce.getAllOrders('completed');
-    const recentlyFinished = await woocommerce.getAllOrders('finished', { modified_after: addDaysIso(targetIso, -(EXPIRY_RECHECK_DAYS + 1)) + 'T00:00:00' })
+    const completed = await store.getAllOrders('completed');
+    const recentlyFinished = await store.getAllOrders('finished')
       .catch(err => { appendBotLog('WARN', 'Could not fetch finished orders; closed-elsewhere check skipped', { error: err.message }); return []; });
     const orders = [...new Map([...completed, ...recentlyFinished].map(o => [o.id, o])).values()];
     let plan = planExpiryRun(orders, targetIso, { recheckDays: EXPIRY_RECHECK_DAYS });
@@ -1120,16 +1139,17 @@ async function runExpiryCheck({ dryRun = false, date = null, maxRemovals = DEFAU
         // (and alerting) on every daily run forever.
         const probe = await guild.members.fetch(discordId).catch(e => e);
         if (probe && (probe.code === 10007 || probe.code === 10013)) return { success: true, notInGuild: true };
+        if (process.env.LIFETIME_ROLE_ID && probe?.roles?.cache?.has(process.env.LIFETIME_ROLE_ID)) return { success: true, keptLifetime: true };
         return removeMember(guild, discordId, 'Membership expired', triggeredBy === 'cron' ? 'SYSTEM' : triggeredBy);
       },
-      markOrderFinished: orderId => woocommerce.markOrderFinished(orderId),
+      markOrderFinished: orderId => store.markOrderFinished(orderId),
       log: appendBotLog,
       critical: logCritical,
       notifyRenewal: r => postKeptMembershipAlert(r).catch(err =>
         appendBotLog('WARN', 'Failed to send renewal alert to Discord', { error: err.message })),
     });
 
-    const changed = outcomes.filter(o => ['removed', 'not_in_guild', 'kept', 'already_without_role'].includes(o.outcome)).length;
+    const changed = outcomes.filter(o => ['removed', 'not_in_guild', 'kept', 'kept_lifetime', 'already_without_role'].includes(o.outcome)).length;
     if (changed) addExpiryDailyCount(todayIso, changed);
 
     const tally = outcomes.reduce((acc, o) => ({ ...acc, [o.outcome]: (acc[o.outcome] || 0) + 1 }), {});
@@ -1654,7 +1674,7 @@ let membersOrderCache = null; // { at, orders }
 async function ordersForMembers() {
   const ttl = Math.max(0, parseInt(process.env.MEMBERS_CACHE_MINUTES || '5', 10) || 0) * 60 * 1000;
   if (membersOrderCache && Date.now() - membersOrderCache.at < ttl) return membersOrderCache;
-  membersOrderCache = { at: Date.now(), orders: await woocommerce.getAllOrdersAnyStatus() };
+  membersOrderCache = { at: Date.now(), orders: await store.getAllOrdersAnyStatus() };
   return membersOrderCache;
 }
 
@@ -1683,7 +1703,7 @@ async function runMembersRequest(interaction, req) {
 
   const cache = await ordersForMembers();
   const data = { orders: cache.orders, members, webinarRows: readWebinarCsv(), memberRoleId, lifetimeRoleId, manualRoleIds, todayIso };
-  const asOf = `\n-# WooCommerce data from ${new Date(cache.at).toISOString().slice(11, 16)} UTC${Date.now() - cache.at > 5000 ? ' (cached)' : ''}`;
+  const asOf = `\n-# Academy data from ${new Date(cache.at).toISOString().slice(11, 16)} UTC${Date.now() - cache.at > 5000 ? ' (cached)' : ''}`;
 
   if (req.sub === 'list') {
     const report = buildMembersReport(data);
@@ -1737,6 +1757,7 @@ function formatAuditSummary(audit) {
 // Schedule daily run: 05:30 UTC (12:30 WIB), after expirychecker.py (05:00 UTC) — see AUTO-KICK JOB.
 cron.schedule("30 5 * * *", () => runExpiryCheck({ triggeredBy: 'cron' }));
 cron.schedule("0 6 * * *", runExpiryReminder);
+cron.schedule("*/10 * * * *", activateLinkedOrders);
 
 // Temporary test API to run expiry check on demand (protected)
 app.post('/run-expiry-check', async (req, res) => {
@@ -1787,7 +1808,7 @@ app.post('/test/mailketing', async (req, res) => {
       firstName = 'Brian',
       durationLabel = '1 Tahun',
       expiryDate = new Date(Date.now() + 24 * 60 * 60 * 1000),
-      renewUrl = 'https://s.id/PerpanjangCTA_TEST'
+      renewUrl = 'https://learn.cryptoteknikal.id/dashboard/membership'
     } = req.body || {};
 
     if (!email) {
