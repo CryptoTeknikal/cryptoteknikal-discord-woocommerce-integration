@@ -32,3 +32,4 @@ pnpm-debug.log*
 
 *.csv
 expiry-daily.json
+expiry-reminders-sent.json

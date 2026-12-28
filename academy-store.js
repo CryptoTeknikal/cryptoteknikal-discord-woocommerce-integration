@@ -126,11 +126,12 @@ export class AcademyStore {
       .map(toOrder);
   }
 
-  async findOrdersExpiringOn(targetDate) {
-    const target = new Date(targetDate).toISOString().slice(0, 10);
-    const members = await this.list('members', 'members');
-    const renewed = new Set(members.filter(each => each.active && (each.lifetime || wibDay(each.ends_at) > target)).map(each => lower(each.email)));
-    return (await this.openOrders()).filter(row => row.expires_on === target && !renewed.has(lower(row.email))).map(toOrder);
+  async unrenewedOrders() {
+    const [rows, members] = await Promise.all([this.openOrders(), this.list('members', 'members')]);
+    const renewed = row => members.some(member => member.active
+      && (lower(member.email) === lower(row.email) || (member.discord_id && member.discord_id === row.discord_id))
+      && (member.lifetime || wibDay(member.ends_at) > row.expires_on));
+    return rows.filter(row => !row.expires_on || !renewed(row)).map(toOrder);
   }
 
   async activateOrder(orderId, { id, tag }) {
