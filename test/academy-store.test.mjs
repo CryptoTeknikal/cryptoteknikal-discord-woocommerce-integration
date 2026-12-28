@@ -43,7 +43,9 @@ check('a store membership ending today loses the role', plan.results.length === 
 a = academy({ rows: [row({ discord_id: '111' })], members: [member()] });
 plan = planExpiryRun(await a.store.getAllOrders('completed'), '2027-01-10');
 check('one renewed on the Academy keeps it, Discord linked there or not', plan.results.length === 1 && plan.results[0].action === 'keep_active_order');
-check('one renewed gets no reminder', (await a.store.findOrdersExpiringOn(new Date(NOW))).length === 0);
+check('one renewed is not among the unrenewed', (await a.store.unrenewedOrders()).length === 0);
+a = academy({ rows: [row({ id: 1, discord_id: '111' }), row({ id: 2, email: 'b@example.com' }), row({ id: 3, email: 'c@example.com', expires_on: '' })], members: [member({ email: 'baru@example.com', discord_id: '111' }), member({ email: 'b@example.com', active: false })] });
+check('renewing with another email counts by Discord, and a lapsed Academy membership does not', (await a.store.unrenewedOrders()).map(o => o.id).join() === '2,3');
 
 const today = '2027-01-10';
 check('an Academy membership is never the bot\'s to end', academyOrders([member({ discord_id: '9', ends_at: unix('2027-01-10T05:00:00Z') }), member({ discord_id: '9', active: false })], [], today).length === 0);

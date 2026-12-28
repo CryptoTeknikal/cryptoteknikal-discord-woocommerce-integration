@@ -8,6 +8,7 @@ import fs from "fs";
 import path from "path";
 import { AcademyStore } from "./academy-store.js";
 import { planExpiryRun, executeExpiryPlan, localTodayIso, isExpiredForActivation, normalizeExpiry, restrictPlan, planToCsv, markAlreadyWithoutRole, addDaysIso, limitPlan, ORDER_CHANGING_ACTIONS } from "./expiry-plan.js";
+import { forgetOldSent, planReminders, reminderDm, reminderReport, sendReminderEmail, sendReminders } from "./expiry-reminder.js";
 import { buildMembersReport, membersToCsv, auditMemberships, auditToCsv, parseFindQuery, findMembership, formatFindResult, md, AUDIT_CODES } from "./membership-report.js";
 
 dotenv.config();
@@ -789,255 +790,39 @@ app.post("/mod/remove", async (req, res) => {
   }
 });
 
-function getDateWithOffset(daysFromNow = 0) {
-  const tzOffsetHours = parseInt(process.env.TZ_OFFSET_HOURS || '7', 10);
-  const date = new Date(Date.now() + tzOffsetHours * 60 * 60 * 1000);
-  date.setDate(date.getDate() + daysFromNow);
-  return date;
-}
-
-function parseMembershipDuration(productName) {
-  const name = productName.toLowerCase();
-
-  if (name.includes('3 bulan')) {
-    return {
-      label: '3 Bulan',
-      months: 3,
-      renewUrl: 'https://learn.cryptoteknikal.id/dashboard/membership'
-    };
-  }
-
-  if (name.includes('1 tahun') || name.includes('12 bulan')) {
-    return {
-      label: '1 Tahun',
-      months: 12,
-      renewUrl: 'https://learn.cryptoteknikal.id/dashboard/membership'
-    };
-  }
-
-  return null; // manual review / unknown
-}
-
-function formatDateIndonesia(date) {
-  const days = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];
-  const months = [
-    'Januari','Februari','Maret','April','Mei','Juni',
-    'Juli','Agustus','September','Oktober','November','Desember'
-  ];
-
-  const d = new Date(date);
-  return `${days[d.getDay()]}, ${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
-}
-
-function buildReminderMessage({ firstName, durationLabel, expiryDateFormatted, renewUrl }) {
-  return `
-Halo ${firstName},
-
-Keanggotaan **Crypto Teknikal Academy** kamu yang berdurasi **${durationLabel}** akan habis pada esok hari, yaitu **${expiryDateFormatted}**.
-Segera lakukan perpanjang membership kamu sebelum habis!
-
-👉 **Perpanjang Keanggotaan Kamu Disini**
-${renewUrl}
-
-Jika link di atas tidak bisa diklik, silakan copy & paste ke browser kamu.
-`;
-}
-
-function buildEmailContent({ firstName, durationLabel, expiryDateFormatted, renewUrl }) {
-  return (
-    `<p>Halo ${firstName},</p>` +
-    `<p>Keanggotaan <strong>Crypto Teknikal Academy</strong> kamu yang berdurasi <strong>${durationLabel}</strong> akan habis pada esok hari, yaitu <strong>${expiryDateFormatted}</strong>. Segera lakukan perpanjang membership kamu sebelum habis!</p>` +
-    `<p>` +
-      `<a href="${renewUrl}" style="display:inline-block;padding:10px 18px;font-size:16px;color:#ffffff;background-color:#5865F2;text-decoration:none;border-radius:6px;">` +
-        `Perpanjang Keanggotaan Kamu Disini` +
-      `</a>` +
-    `</p>` +
-    `<p>Jika tombol di atas tidak berfungsi, bisa klik link di sini: <a href="${renewUrl}">${renewUrl}</a></p>`
-  );
-}
-
-async function sendExpiryReminderEmail({
-  firstName,
-  email,
-  durationLabel,
-  expiryDateFormatted,
-  renewUrl
-}) {
-  if (!email) return { success: false, reason: 'NO_EMAIL' };
-
-  const htmlContent = buildEmailContent({
-    firstName,
-    durationLabel,
-    expiryDateFormatted,
-    renewUrl
-  });
-
-  const body = new URLSearchParams({
-    from_name: process.env.MAIL_FROM_NAME,
-    from_email: process.env.MAIL_FROM_EMAIL,
-    recipient: email,
-    subject: '⚠️ Reminder: Keanggotaan CTA Anda Akan Habis Besok',
-    content: htmlContent,
-    attach1: '',
-    attach2: '',
-    attach3: '',
-    api_token: process.env.MAIL_API_TOKEN
-  }).toString();
-
-  try {
-    const res = await fetch('https://api.mailketing.co.id/api/v1/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Content-Length': Buffer.byteLength(body).toString()
-      },
-      body
-    });
-
-    const text = await res.text();
-
-    appendBotLog('INFO', 'Expiry reminder email sent', {
-      email,
-      response: text
-    });
-
-    return { success: true };
-  } catch (err) {
-    appendBotLog('ERROR', 'Failed to send expiry reminder email', {
-      email,
-      error: err.message
-    });
-
-    return { success: false, error: err.message };
-  }
-}
-
-async function sendExpiryReminderDMAndEmail(order) {
-  const meta = order.meta_data || [];
-  const discordId = meta.find(m => m.key === 'discord_id')?.value;
-  const firstName =
-    order.billing?.first_name ||
-    'Member';
-
-  const item = order.line_items?.[0];
-  if (!item) {
-    appendBotLog('WARN', 'Reminder skipped — no line item', { orderId: order.id });
-    return { success: false };
-  }
-
-  const membership = parseMembershipDuration(item.name);
-  if (!membership) {
-    appendBotLog('WARN', 'Reminder skipped — unknown product duration', {
-      orderId: order.id,
-      productName: item.name
-    });
-    return { success: false };
-  }
-
-  const orderExpiry = meta.find(m => m.key === 'expiry_date')?.value;
-  const expiryDate = new Date(orderExpiry);
-  const expiryFormatted = formatDateIndonesia(expiryDate);
-
-  if (order.billing?.email) {
-    await sendExpiryReminderEmail({
-      firstName,
-      email: order.billing.email,
-      durationLabel: membership.label,
-      expiryDateFormatted: expiryFormatted,
-      renewUrl: membership.renewUrl
-    });
-  }
-
-  if (!discordId) {
-    appendBotLog('WARN', 'Reminder skipped — NO DISCORD ID', { orderId: order.id });
-    return { success: false, reason: 'NO_DISCORD_ID' };
-  }
-
-  try {
-    const user = await client.users.fetch(discordId);
-    if (!user) throw new Error('User not found');
-
-    const message = buildReminderMessage({
-      firstName,
-      durationLabel: membership.label,
-      expiryDateFormatted: expiryFormatted,
-      renewUrl: membership.renewUrl
-    });
-
-    await user.send(message);
-
-    appendBotLog('INFO', 'Expiry reminder DM sent', {
-      orderId: order.id,
-      discordId,
-      duration: membership.label
-    });
-
-    return { success: true };
-  } catch (err) {
-    appendBotLog('ERROR', 'Failed to send expiry reminder DM', {
-      orderId: order.id,
-      discordId,
-      error: err.message
-    });
-
-    return { success: false, error: err.message };
-  }
-}
-
 const REMIND_MEMBERS = process.env.EXPIRY_REMIND_MEMBERS === 'true';
+const REMINDER_STATE_FILE = process.env.REMINDER_STATE_FILE || path.join(process.cwd(), 'expiry-reminders-sent.json');
+
+function readRemindersSent() {
+  return fs.existsSync(REMINDER_STATE_FILE) ? JSON.parse(fs.readFileSync(REMINDER_STATE_FILE, 'utf8')) : {};
+}
 
 async function runExpiryReminder() {
-  appendBotLog('INFO', 'Running expiry reminder (tomorrow)...');
+  const todayIso = localTodayIso();
+  appendBotLog('INFO', 'Running expiry reminder...', { todayIso, sending: REMIND_MEMBERS });
 
   try {
-    const guild = await client.guilds.fetch(process.env.GUILD_ID);
-    // Find orders expiring today using a fixed timezone offset (default UTC+7)
-    const tomorrow = getDateWithOffset(1);
+    const reminders = planReminders(await store.unrenewedOrders(), todayIso);
+    const outcomes = REMIND_MEMBERS
+      ? await sendReminders(reminders, {
+        sent: forgetOldSent(readRemindersSent(), todayIso),
+        todayIso,
+        email: sendReminderEmail,
+        dm: async reminder => (await client.users.fetch(reminder.discordId)).send(reminderDm(reminder)),
+        save: sent => fs.writeFileSync(REMINDER_STATE_FILE, JSON.stringify(sent)),
+        log: appendBotLog,
+      })
+      : reminders;
+    appendBotLog('INFO', 'Expiry reminder done', { count: outcomes.length, outcomes: outcomes.map(({ key, outcome, emailed, messaged }) => ({ key, outcome, emailed, messaged })) });
 
-    const expiringTomorrow = await store.findOrdersExpiringOn(tomorrow);
-    appendBotLog(
-      'INFO',
-      `Found ${expiringTomorrow.length} orders expiring tomorrow`,
-      { count: expiringTomorrow.length, date: tomorrow.toISOString().slice(0, 10) }
-    );
-
-    if (!ADMIN_LOG_CHANNEL_ID || !client.user) return;
-
-    const channel = await client.channels.fetch(ADMIN_LOG_CHANNEL_ID).catch(() => null);
-    if (!channel?.isTextBased()) return;
-
-    if (expiringTomorrow.length === 0) {
-      await channel.send(
-        `🟢 **Expiry Reminder**\nNo memberships expiring tomorrow (${tomorrow.toISOString().slice(0, 10)})`
-      );
-      return;
+    const channel = ADMIN_LOG_CHANNEL_ID && client.user ? await client.channels.fetch(ADMIN_LOG_CHANNEL_ID).catch(() => null) : null;
+    if (channel?.isTextBased()) {
+      for (const chunk of reminderReport(outcomes, { todayIso, sending: REMIND_MEMBERS })) await channel.send(chunk);
     }
-
-    let buffer = `⏳ **Memberships Expiring Tomorrow** (${tomorrow.toISOString().slice(0, 10)})\n`;
-
-    for (const order of expiringTomorrow) {
-      const meta = order.meta_data || [];
-      const discordId = meta.find(m => m.key === 'discord_id')?.value || 'N/A';
-      const expiry = meta.find(m => m.key === 'expiry_date')?.value || 'unknown';
-
-      const warning = discordId === 'N/A' ? ' ⚠️' : '';
-      const line = `• Order #${order.id} | Discord: ${discordId} | Expiry: ${expiry}${warning}\n`;
-
-      if ((buffer + line).length > 1800) {
-        await channel.send(buffer);
-        buffer = '';
-      }
-      buffer += line;
-      if (REMIND_MEMBERS) await sendExpiryReminderDMAndEmail(order);
-    }
-
-    if (buffer.trim()) {
-      await channel.send(buffer);
-    }
-
-    return { success: true, count: expiringTomorrow.length };
+    return { success: true, sending: REMIND_MEMBERS, count: outcomes.length, outcomes };
   } catch (err) {
     appendBotLog('ERROR', 'Expiry reminder failed', { error: err.message });
+    await logCritical('Expiry Reminder Failed', { error: err.message });
     return { success: false, error: err.message };
   }
 }
@@ -1756,7 +1541,7 @@ function formatAuditSummary(audit) {
 
 // Schedule daily run: 05:30 UTC (12:30 WIB), after expirychecker.py (05:00 UTC) — see AUTO-KICK JOB.
 cron.schedule("30 5 * * *", () => runExpiryCheck({ triggeredBy: 'cron' }));
-cron.schedule("0 6 * * *", runExpiryReminder);
+cron.schedule("0 2 * * *", runExpiryReminder);
 cron.schedule("*/10 * * * *", activateLinkedOrders);
 
 // Temporary test API to run expiry check on demand (protected)
@@ -1803,42 +1588,12 @@ app.post('/test/mailketing', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Unauthorized' });
     }
 
-    const {
-      email,
-      firstName = 'Brian',
-      durationLabel = '1 Tahun',
-      expiryDate = new Date(Date.now() + 24 * 60 * 60 * 1000),
-      renewUrl = 'https://learn.cryptoteknikal.id/dashboard/membership'
-    } = req.body || {};
+    const { email, firstName = 'Brian', plan = '3 Bulan', days = 7 } = req.body || {};
+    if (!email) return res.status(400).json({ success: false, error: 'email is required' });
 
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        error: 'email is required'
-      });
-    }
-
-    const expiryFormatted = formatDateIndonesia(new Date(expiryDate));
-
-    const result = await sendExpiryReminderEmail({
-      firstName,
-      email,
-      durationLabel,
-      expiryDateFormatted: expiryFormatted,
-      renewUrl
-    });
-
-    return res.json({
-      success: true,
-      sentTo: email,
-      preview: {
-        firstName,
-        durationLabel,
-        expiryDateFormatted: expiryFormatted,
-        renewUrl
-      },
-      result
-    });
+    const sample = { orderId: 0, days: Number(days), expiry: addDaysIso(localTodayIso(), Number(days)), plan, name: firstName, email };
+    await sendReminderEmail(sample);
+    return res.json({ success: true, sentTo: email, sample });
   } catch (err) {
     appendBotLog('ERROR', 'Mailketing test API failed', { error: err.message });
     return res.status(500).json({ success: false, error: err.message });
